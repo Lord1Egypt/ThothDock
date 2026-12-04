@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -152,7 +154,8 @@ func prootVersion(rt *runtime.PRootRuntime) string {
 	return "unknown"
 }
 
-// nameservers reads "nameserver" lines.
+// nameservers reads "nameserver" lines. Scoped IPv6 addresses
+// (fe80::1%wlan0), which Android reports for link-local routers, are kept.
 func nameservers(path string) []string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -163,8 +166,11 @@ func nameservers(path string) []string {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) >= 2 && fields[0] == "nameserver" && net.ParseIP(fields[1]) != nil {
-			out = append(out, fields[1])
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		if a, err := netip.ParseAddr(fields[1]); err == nil {
+			out = append(out, a.String())
 		}
 	}
 	return out
@@ -172,30 +178,84 @@ func nameservers(path string) []string {
 
 // useResolver points Go's resolver at path's nameservers when the system
 // has no /etc/resolv.conf (Android), so the daemon can reach registries.
+// It is installed even while path lists no nameservers: Android writes the
+// file when a network comes up, and without this resolver Go would query
+// [::1]:53 for the rest of the daemon's life.
 func useResolver(path string) {
 	if _, err := os.Stat("/etc/resolv.conf"); err == nil && path == "/etc/resolv.conf" {
 		return
 	}
-	if len(nameservers(path)) == 0 {
-		return
-	}
-	// The file is read on every lookup: Android rewrites it when the
-	// network changes.
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: resolverDial(path)}
+}
+
+// dnsPort is a variable so tests can serve DNS without privileges.
+var dnsPort = "53"
+
+// resolverDial reads path on every dial (Android rewrites it when the
+// network changes) and starts at the nameserver that last answered. A
+// failed or timed-out read moves on to the next one, so the retry Go makes
+// after a timeout reaches a different server.
+func resolverDial(path string) func(context.Context, string, string) (net.Conn, error) {
+	var preferred atomic.Uint32
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		servers := nameservers(path)
+		if len(servers) == 0 {
+			return nil, errors.New("no nameservers in " + path)
+		}
+		start := int(preferred.Load())
+		var lastErr error
+		for i := range servers {
+			idx := (start + i) % len(servers)
 			var d net.Dialer
-			lastErr := errors.New("no nameservers in " + path)
-			for _, s := range nameservers(path) {
-				c, err := d.DialContext(ctx, network, net.JoinHostPort(s, "53"))
-				if err == nil {
-					return c, nil
-				}
+			c, err := d.DialContext(ctx, network, net.JoinHostPort(servers[idx], dnsPort))
+			if err != nil {
 				lastErr = err
+				continue
 			}
-			return nil, lastErr
-		},
+			nc := &nameserverConn{Conn: c, failed: func() {
+				preferred.CompareAndSwap(uint32(start), uint32(idx+1))
+			}, answered: func() { preferred.Store(uint32(idx)) }}
+			// Go's resolver frames queries for UDP only on a net.PacketConn.
+			if pc, ok := c.(net.PacketConn); ok {
+				return &nameserverPacketConn{nc, pc}, nil
+			}
+			return nc, nil
+		}
+		return nil, lastErr
 	}
+}
+
+// nameserverConn reports whether its nameserver answered. Go's resolver
+// uses one connection from one goroutine.
+type nameserverConn struct {
+	net.Conn
+	failed, answered func()
+	ok               bool
+}
+
+func (c *nameserverConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 && !c.ok {
+		c.ok = true
+		c.answered()
+	} else if err != nil && !c.ok {
+		c.failed()
+	}
+	return n, err
+}
+
+type nameserverPacketConn struct {
+	*nameserverConn
+	pc net.PacketConn
+}
+
+func (c *nameserverPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := c.Read(b)
+	return n, c.RemoteAddr(), err
+}
+
+func (c *nameserverPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	return c.pc.WriteTo(b, addr)
 }
 
 // lockRoot takes the data root's exclusive lock, so two daemons (or a
